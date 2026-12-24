@@ -1,6 +1,8 @@
 services:
   db:
-    image: postgres:18
+    build: ./db
+    command: postgres -c shared_preload_libraries=timescaledb -c timescaledb.telemetry_level=off
+    shm_size: 256mb
     restart: always
     container_name: postgres
     env_file: .env

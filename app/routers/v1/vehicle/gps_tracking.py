@@ -47,12 +47,20 @@ def parse_raw_gps(raw_data: io.BytesIO, imei: str) -> list[GpsEntryDB]:
 _COPY_COLUMNS = ("latitude", "longitude", "speed", "altitude", "vsat", "usat", "accuracy", "timestamp", "imei")
 
 
-def store_gps_entries(session: Session, entries: list[GpsEntryDB]) -> None:
-    """Bulk-insert with COPY, which is several times faster than session.add_all().
+def store_gps_entries(session: Session, imei: str, entries: list[GpsEntryDB]) -> int:
+    """Store the entries this device has not sent before and return how many.
 
+    Devices send a whole file again when they did not get our reply.
+
+    Bulk-inserts with COPY, which is several times faster than session.add_all().
     Values are written unescaped: they are all numbers and timestamps, apart
     from the imei, which must already exist in devicedb.
     """
+    if not entries:
+        return 0
+
+    database.lock_device_uploads(session, imei)
+
     buffer = io.StringIO()
     for entry in entries:
         # The column has no time zone, so COPY drops the offset. Timestamps are
@@ -61,9 +69,30 @@ def store_gps_entries(session: Session, entries: list[GpsEntryDB]) -> None:
     buffer.seek(0)
 
     # The raw connection shares the session's transaction.
+    columns = ", ".join(_COPY_COLUMNS)
     with session.connection().connection.cursor() as cursor:
-        cursor.copy_expert(f"COPY gpsentrydb ({', '.join(_COPY_COLUMNS)}) FROM STDIN", buffer)
+        cursor.execute(f"CREATE TEMP TABLE gps_upload ON COMMIT DROP AS SELECT {columns} FROM gpsentrydb WITH NO DATA")
+        cursor.copy_expert(f"COPY gps_upload ({columns}) FROM STDIN", buffer)
+        cursor.execute("ANALYZE gps_upload")
+        # The time range is implied by the join, but spelling it out lets
+        # Postgres skip everything outside of it.
+        cursor.execute(f"""
+            INSERT INTO gpsentrydb ({columns})
+            SELECT {columns} FROM gps_upload u
+            WHERE NOT EXISTS (
+                SELECT 1 FROM gpsentrydb g
+                WHERE g.imei = %s AND g."timestamp" = u."timestamp"
+                  AND g."timestamp" BETWEEN %s AND %s)
+            """, (imei, *_utc_range(entries)))
+        stored = cursor.rowcount
     session.commit()
+
+    return stored
+
+
+def _utc_range(entries: list[GpsEntryDB]) -> tuple[datetime, datetime]:
+    timestamps = [entry.timestamp.replace(tzinfo=None) for entry in entries]
+    return min(timestamps), max(timestamps)
 
 
 @router.post("/log/upload")
@@ -103,20 +132,21 @@ async def upload_gps(request: Request, session: SessionDep, device: DeviceDB = D
     span = ((parsed_gps_entries[0].timestamp, parsed_gps_entries[-1].timestamp)
             if parsed_gps_entries else None)
 
-    await run_in_threadpool(store_gps_entries, session, parsed_gps_entries)
+    stored = await run_in_threadpool(store_gps_entries, session, device.imei, parsed_gps_entries)
+    skipped = len(parsed_gps_entries) - stored
 
     if span:
-        log.info("Stored %d GPS entries from %s (%d B, %s to %s)",
-                 len(parsed_gps_entries), device.imei, len(body),
-                 span[0].isoformat(), span[1].isoformat(),
-                 extra={"imei": device.imei, "entries": len(parsed_gps_entries),
+        log.info("Stored %d GPS entries from %s (%d B, %s to %s), skipped %d already stored",
+                 stored, device.imei, len(body),
+                 span[0].isoformat(), span[1].isoformat(), skipped,
+                 extra={"imei": device.imei, "entries": stored, "skipped": skipped,
                         "bytes": len(body)})
     else:
         log.info("GPS upload from %s contained no entries", device.imei,
                  extra={"imei": device.imei, "bytes": len(body)})
 
     return {
-        "Added": len(parsed_gps_entries)
+        "Added": stored
     }
 
 

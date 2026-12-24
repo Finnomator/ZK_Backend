@@ -3,8 +3,8 @@ from datetime import datetime, timezone, timedelta
 from typing import Annotated
 
 from fastapi import Depends
-from sqlalchemy import create_engine, delete
-from sqlmodel import SQLModel, Session
+from sqlalchemy import create_engine, delete, func
+from sqlmodel import SQLModel, Session, select
 
 from app.internal import config
 from app.internal.config import DATABASE_URL
@@ -36,6 +36,16 @@ def insert_default_admin():
         # password came from the environment.
         log.warning("Created the default admin account %r", config.DEFAULT_ADMIN_NAME,
                     extra={"username": config.DEFAULT_ADMIN_NAME})
+
+
+def lock_device_uploads(session: Session, imei: str):
+    """Make uploads of one device wait for each other until the transaction ends.
+
+    A device that gave up waiting for a reply sends its file again while the
+    first copy may still be being stored. Without this, neither would see the
+    other's rows and both would be kept.
+    """
+    session.exec(select(func.pg_advisory_xact_lock(func.hashtextextended(imei, 0))))
 
 
 class UserDataDeletionResult:

@@ -3,6 +3,8 @@ from collections import Counter
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Request, Response, HTTPException
+from fastapi.concurrency import run_in_threadpool
+from sqlmodel import Session, select
 
 from app import database
 from app.auth import auth_device
@@ -16,13 +18,51 @@ log = logging.getLogger("app.devicelog")
 router = APIRouter(prefix="/log", tags=["Logs"])
 
 
+def _identity(entry) -> tuple:
+    # The database returns UTC without a time zone.
+    return entry.timestamp.replace(tzinfo=None), entry.level, entry.task, entry.message
+
+
+def store_new_log_entries(session: Session, imei: str, entries: list[LogEntryDB]) -> Counter:
+    """Store the entries this device has not sent before and count them by level.
+
+    Devices send a whole file again when they did not get our reply, usually
+    with new lines added to it. Lines repeated within one file are kept.
+    """
+    database.lock_device_uploads(session, imei)
+
+    # Without a synced clock, timestamps restart with every boot. Two such lines
+    # can look the same without being the same event, so they are always kept.
+    dated = [e for e in entries if e.timestamp.year >= 2025]
+    known: set[tuple] = set()
+
+    if dated:
+        timestamps = [e.timestamp.replace(tzinfo=None) for e in dated]
+        known = {_identity(row) for row in session.exec(
+            select(LogEntryDB.timestamp, LogEntryDB.level, LogEntryDB.task, LogEntryDB.message)
+            .where(LogEntryDB.imei == imei)
+            .where(LogEntryDB.timestamp >= min(timestamps))
+            .where(LogEntryDB.timestamp <= max(timestamps)))}
+
+    new = [e for e in entries if e.timestamp.year < 2025 or _identity(e) not in known]
+
+    # Counted before committing: commit expires every instance, so reading
+    # e.level afterwards would issue a SELECT per entry.
+    levels = Counter(getattr(e.level, "value", str(e.level)) for e in new)
+
+    session.add_all(new)
+    session.commit()
+
+    return levels
+
+
 @router.post("/upload")
 async def upload_log(session: database.SessionDep, request: Request, device: DeviceDB = Depends(auth_device)):
     upload_time = datetime.now(timezone.utc)
     file = await request.body()  # read raw bytes from body
     raw_log = file.decode()
     try:
-        parsed_entries = parse_log(raw_log)
+        parsed_entries = await run_in_threadpool(parse_log, raw_log)
     except Exception as ve:
         bad = BadLogDB(text=raw_log, upload_timestamp=upload_time, imei=device.imei)
         session.add(bad)
@@ -38,16 +78,13 @@ async def upload_log(session: database.SessionDep, request: Request, device: Dev
 
     log_db: list[LogEntryDB] = [LogEntryDB.from_dataclass(pe, device.imei, upload_time) for pe in parsed_entries]
 
-    # Counted before committing: commit expires every instance, so reading
-    # e.level afterwards would issue a SELECT per entry.
-    levels = Counter(getattr(e.level, "value", str(e.level)) for e in log_db)
+    levels = await run_in_threadpool(store_new_log_entries, session, device.imei, log_db)
+    stored = levels.total()
+    skipped = len(log_db) - stored
 
-    session.add_all(log_db)
-    session.commit()
-
-    log.info("Stored %d log entries from %s (%d B) %s",
-             len(log_db), device.imei, len(file), dict(levels),
-             extra={"imei": device.imei, "entries": len(log_db), "bytes": len(file),
+    log.info("Stored %d log entries from %s (%d B) %s, skipped %d already stored",
+             stored, device.imei, len(file), dict(levels), skipped,
+             extra={"imei": device.imei, "entries": stored, "skipped": skipped, "bytes": len(file),
                     "levels": {k: v for k, v in levels.items()}})
 
     # A device reporting its own errors is worth surfacing without having to
