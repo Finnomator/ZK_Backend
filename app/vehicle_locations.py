@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 
 from pykml import parser
 from urllib.request import urlopen
@@ -73,7 +73,7 @@ def match_vehicle_names_to_ids(vehicle_names: list[str]) -> dict[str, int]:
 
 def fetch_locations_and_place_in_db(dry_run: bool = False):
 
-    ts = datetime.now()
+    ts = datetime.now(timezone.utc)
 
     root = fetch_latest_kml()
     data = extract_placemarks(root)

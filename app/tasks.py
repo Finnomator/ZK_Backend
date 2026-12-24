@@ -3,12 +3,17 @@ from datetime import timedelta
 
 from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED
 from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
 from app import database
 from app import vehicle_locations
 
 log = logging.getLogger("app.tasks")
 
 RETENTION = timedelta(days=6 * 30)
+
+# A fixed time rather than an interval: an interval starts over with every
+# restart, so a day with a restart was skipped. After the nightly uploads.
+VEHICLE_LOCATIONS_AT = CronTrigger(hour=5, timezone="Europe/Berlin")
 
 scheduler = BackgroundScheduler()
 
@@ -46,8 +51,9 @@ def stop_background_user_data_cleanup_task():
 
 
 def start_vehicle_location_gathering():
-    scheduler.add_job(vehicle_locations.fetch_locations_and_place_in_db, "interval", days=1, id="gather_vehicle_locations")
-    log.info("Scheduled the daily vehicle location fetch")
+    job = scheduler.add_job(vehicle_locations.fetch_locations_and_place_in_db, VEHICLE_LOCATIONS_AT,
+                            id="gather_vehicle_locations", misfire_grace_time=3600)
+    log.info("Scheduled the daily vehicle location fetch, next at %s", job.next_run_time.isoformat())
 
 def stop_vehicle_location_gathering():
     scheduler.remove_job("gather_vehicle_locations")
