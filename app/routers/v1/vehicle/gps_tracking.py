@@ -97,7 +97,7 @@ def _utc_range(entries: list[GpsEntryDB]) -> tuple[datetime, datetime]:
 
 @router.post("/log/upload")
 async def upload_gps(request: Request, session: SessionDep, device: DeviceDB = Depends(auth_device)):
-    upload_time = datetime.now()
+    upload_time = datetime.now(timezone.utc)
 
     body = await request.body()
 

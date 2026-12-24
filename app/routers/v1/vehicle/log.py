@@ -37,7 +37,8 @@ def store_new_log_entries(session: Session, imei: str, entries: list[LogEntryDB]
     known: set[tuple] = set()
 
     if dated:
-        timestamps = [e.timestamp.replace(tzinfo=None) for e in dated]
+        # Kept aware: newer sqlmodel versions refuse naive datetimes in queries.
+        timestamps = [e.timestamp for e in dated]
         known = {_identity(row) for row in session.exec(
             select(LogEntryDB.timestamp, LogEntryDB.level, LogEntryDB.task, LogEntryDB.message)
             .where(LogEntryDB.imei == imei)
