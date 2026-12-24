@@ -4,7 +4,8 @@ import struct
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from sqlmodel import select
+from fastapi.concurrency import run_in_threadpool
+from sqlmodel import Session, select
 
 from app import database
 from app.auth import auth_device, DeviceDB
@@ -43,6 +44,28 @@ def parse_raw_gps(raw_data: io.BytesIO, imei: str) -> list[GpsEntryDB]:
     return db_entries
 
 
+_COPY_COLUMNS = ("latitude", "longitude", "speed", "altitude", "vsat", "usat", "accuracy", "timestamp", "imei")
+
+
+def store_gps_entries(session: Session, entries: list[GpsEntryDB]) -> None:
+    """Bulk-insert with COPY, which is several times faster than session.add_all().
+
+    Values are written unescaped: they are all numbers and timestamps, apart
+    from the imei, which must already exist in devicedb.
+    """
+    buffer = io.StringIO()
+    for entry in entries:
+        # The column has no time zone, so COPY drops the offset. Timestamps are
+        # UTC already (see parse_raw_gps).
+        buffer.write("\t".join(str(getattr(entry, column)) for column in _COPY_COLUMNS) + "\n")
+    buffer.seek(0)
+
+    # The raw connection shares the session's transaction.
+    with session.connection().connection.cursor() as cursor:
+        cursor.copy_expert(f"COPY gpsentrydb ({', '.join(_COPY_COLUMNS)}) FROM STDIN", buffer)
+    session.commit()
+
+
 @router.post("/log/upload")
 async def upload_gps(request: Request, session: SessionDep, device: DeviceDB = Depends(auth_device)):
     upload_time = datetime.now()
@@ -62,7 +85,9 @@ async def upload_gps(request: Request, session: SessionDep, device: DeviceDB = D
                     extra={"imei": device.imei, "bytes": len(body)})
 
     try:
-        parsed_gps_entries = parse_raw_gps(io.BytesIO(body), device.imei)
+        # Parsing and storing a day of entries takes long enough to stall every
+        # other request if it runs on the event loop.
+        parsed_gps_entries = await run_in_threadpool(parse_raw_gps, io.BytesIO(body), device.imei)
     except Exception as e:
         bad = BadGpsLogDB(raw_data=body, imei=device.imei, upload_timestamp=upload_time)
         session.add(bad)
@@ -75,13 +100,10 @@ async def upload_gps(request: Request, session: SessionDep, device: DeviceDB = D
                          "badgpslog_id": bad.id, "error": str(e)})
         raise HTTPException(200, "Malformed log") # Prevent device from uploading logs unnecessarily
 
-    # Read before committing: commit expires every instance, so touching them
-    # afterwards would issue a SELECT per row.
     span = ((parsed_gps_entries[0].timestamp, parsed_gps_entries[-1].timestamp)
             if parsed_gps_entries else None)
 
-    session.add_all(parsed_gps_entries)
-    session.commit()
+    await run_in_threadpool(store_gps_entries, session, parsed_gps_entries)
 
     if span:
         log.info("Stored %d GPS entries from %s (%d B, %s to %s)",
